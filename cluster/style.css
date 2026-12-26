@@ -56,10 +56,16 @@ input:focus { border-color: #9db9d6; box-shadow: 0 0 0 3px rgba(45, 108, 173, .0
 }
 .gate-card h1 { margin: 0; font-size: 18px; font-weight: 600; }
 .gate-sub { margin: 0 0 6px; color: var(--muted); font-size: 13px; }
-.gate-card input { width: 100%; }
+.gate-card input[type="password"] { width: 100%; font-size: 16px; }
+.remember { display: flex; align-items: center; gap: 9px; min-height: 36px; font-size: 14px; cursor: pointer; }
+.remember input { margin: 0; width: 17px; height: 17px; accent-color: #21615a; cursor: pointer; }
+.gate-card .primary { min-height: 44px; }
+.gate-card :focus-visible, #lock:focus-visible { outline: 2px solid #21615a; outline-offset: 3px; }
 .gate-hint { margin: 4px 0 0; color: #93a2b4; font-size: 12px; }
 .gate-error { margin: 0; color: #c0392b; font-size: 12.5px; }
 .gate-error[hidden] { display: none; }
+.notice { color: #8a5510; padding: 10px 20px; background: #fff6e5; margin: 0; }
+#lock { flex-shrink: 0; }
 
 /* 看板 */
 .topbar {
@@ -212,6 +218,8 @@ tbody tr:hover { background: #f9fbfd; }
 body.modal-open { overflow: hidden; }
 
 @media (max-width: 720px) {
+  .topbar { padding: 14px 16px 10px; gap: 6px; flex-wrap: wrap; }
+  #lock { padding-inline: 6px; }
   .modal { padding: 0; }
   .modal-body { width: 100vw; max-height: 100vh; border-radius: 0; }
   .search input { width: 100%; }

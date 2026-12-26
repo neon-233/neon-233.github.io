@@ -3,7 +3,6 @@
 /* 静态发布版：数据在 data/cluster.enc.json 中用 AES-256-GCM 加密，
    密码只在浏览器本地参与 PBKDF2 派生，代码与页面都不保存明文密码。 */
 
-const enc = (text) => new TextEncoder().encode(text);
 const SVG_CIRC = 2 * Math.PI * 52;
 const PHASE_ORDER = { RUNNING: 0, R: 0, PENDING: 1, Q: 1, HELD: 2, H: 2 };
 const PHASE_LABEL = { running: '运行', queued: '排队', held: '挂起' };
@@ -16,17 +15,77 @@ function b64ToBytes(text) {
   return bytes;
 }
 
-async function decryptPayload(password, envelope) {
-  const base = await crypto.subtle.importKey('raw', enc(password), 'PBKDF2', false, ['deriveKey']);
+function parseEnvelope(data) {
+  if (!data || data.v !== 1 || data.alg !== 'AES-256-GCM' || data.kdf !== 'PBKDF2-SHA256'
+      || !Number.isSafeInteger(data.iter) || data.iter <= 0 || data.iter > 2000000) {
+    throw new Error('Invalid snapshot metadata');
+  }
+  const salt = b64ToBytes(data.salt);
+  const iv = b64ToBytes(data.iv);
+  const ct = b64ToBytes(data.ct);
+  if (salt.length !== 16 || iv.length !== 12 || ct.length <= 16) throw new Error('Invalid snapshot');
+  return { salt, iv, ct, iterations: data.iter };
+}
+
+async function decryptPayload(base, envelope) {
   const key = await crypto.subtle.deriveKey(
-    { name: 'PBKDF2', salt: b64ToBytes(envelope.salt), iterations: envelope.iter, hash: 'SHA-256' },
+    { name: 'PBKDF2', salt: envelope.salt, iterations: envelope.iterations, hash: 'SHA-256' },
     base,
     { name: 'AES-GCM', length: 256 },
     false,
     ['decrypt'],
   );
-  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBytes(envelope.iv) }, key, b64ToBytes(envelope.ct));
-  return JSON.parse(new TextDecoder().decode(plain));
+  let plain;
+  try {
+    plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: envelope.iv }, key, envelope.ct);
+  } catch (failure) {
+    if (failure.name === 'OperationError') throw new Error('SNAPSHOT_AUTH_FAILED');
+    throw failure;
+  }
+  const data = JSON.parse(new TextDecoder().decode(plain));
+  if (!data || !Array.isArray(data.clusters) || !data.generated) throw new Error('Invalid dashboard');
+  return data;
+}
+
+// 设备授权只保存在当前浏览器的 IndexedDB。等事务提交后再报告保存或删除成功。
+function deviceStore(mode, action) {
+  return new Promise((resolve, reject) => {
+    const opening = indexedDB.open('jisuan-cluster', 1);
+    opening.onupgradeneeded = () => opening.result.createObjectStore('access');
+    opening.onerror = () => reject(opening.error);
+    opening.onsuccess = () => {
+      const db = opening.result;
+      try {
+        const transaction = db.transaction('access', mode);
+        const request = action(transaction.objectStore('access'));
+        transaction.oncomplete = () => resolve(request.result);
+        transaction.onabort = () => reject(transaction.error);
+      } catch (failure) {
+        reject(failure);
+      } finally {
+        db.close();
+      }
+    };
+  });
+}
+
+async function rememberDevice(bytes) {
+  const key = await crypto.subtle.generateKey(
+    { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'unwrapKey'],
+  );
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const wrapped = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, bytes);
+  await deviceStore('readwrite', (store) => store.put({ key, iv, wrapped }, 'device'));
+}
+
+function restoreDevice(record) {
+  // 每份快照都有新盐。恢复不可导出的派生密钥，再按最新快照重新派生解密密钥。
+  return crypto.subtle.unwrapKey('raw', record.wrapped, record.key, { name: 'AES-GCM', iv: record.iv },
+    'PBKDF2', false, ['deriveKey']);
+}
+
+function forgetDevice() {
+  return deviceStore('readwrite', (store) => store.delete('device'));
 }
 
 function el(tag, attrs, children) {
@@ -284,38 +343,144 @@ function render(data) {
 }
 
 let envelope = null;
+const gateButton = document.getElementById('gateBtn');
+const passwordInput = document.getElementById('gatePwd');
+const remember = document.getElementById('remember');
+const gateError = document.getElementById('gateError');
+const lock = document.getElementById('lock');
+
+function showGateError(message, retry = false) {
+  gateError.textContent = message;
+  gateError.hidden = false;
+  document.getElementById('retry').hidden = !retry;
+}
+
+function readyForPassword() {
+  gateButton.disabled = false;
+  passwordInput.disabled = false;
+  gateButton.textContent = '进入';
+}
+
+function openDashboard(data, remembered) {
+  lock.textContent = remembered ? '退出并清除免密' : '退出';
+  passwordInput.value = '';
+  render(data);
+}
+
+async function logout() {
+  lock.disabled = true;
+  try {
+    if (!remember.disabled) await forgetDevice();
+    location.reload();
+  } catch (failure) {
+    lock.disabled = false;
+    showNotice('浏览器未能清除免密授权，请再次退出或清除此网站的数据。');
+  }
+}
+
+function showNotice(message) {
+  const notice = document.getElementById('notice');
+  notice.textContent = message;
+  notice.hidden = false;
+}
 
 async function onSubmit(event) {
   event.preventDefault();
-  const button = document.getElementById('gateBtn');
-  const input = document.getElementById('gatePwd');
-  const error = document.getElementById('gateError');
-  error.hidden = true;
-  button.disabled = true;
-  button.textContent = '校验中…';
+  if (!envelope || gateButton.disabled) return;
+  gateError.hidden = true;
+  gateButton.disabled = true;
+  gateButton.textContent = '校验中…';
+  const bytes = new TextEncoder().encode(passwordInput.value.trim());
   try {
-    const data = await decryptPayload(input.value.trim(), envelope);
-    input.value = '';
-    render(data);
+    const base = await crypto.subtle.importKey('raw', bytes, 'PBKDF2', false, ['deriveKey']);
+    const data = await decryptPayload(base, envelope);
+    let saved = false;
+    if (remember.checked && !remember.disabled) {
+      try {
+        await rememberDevice(bytes);
+        saved = true;
+      } catch (failure) {
+        showNotice('已进入看板。此浏览器未能保存免密授权，下次仍需输入密码。');
+      }
+    }
+    openDashboard(data, saved);
   } catch (failure) {
-    error.hidden = false;
-    input.select();
-    await new Promise((resolve) => setTimeout(resolve, 600));
+    if (failure.message === 'SNAPSHOT_AUTH_FAILED') {
+      showGateError('密码不正确或数据校验失败，请确认密码后重试。');
+    } else if (failure.name === 'NotSupportedError') {
+      showGateError('当前浏览器不支持安全验证，请使用最新版系统浏览器。');
+    } else {
+      showGateError('看板校验异常，请刷新页面后重试。', true);
+    }
+    readyForPassword();
+    passwordInput.select();
   } finally {
-    button.disabled = false;
-    button.textContent = '进入';
+    bytes.fill(0);
+  }
+}
+
+async function tryRememberedDevice() {
+  let record;
+  try {
+    record = await deviceStore('readonly', (store) => store.get('device'));
+    remember.disabled = false;
+  } catch (failure) {
+    document.getElementById('gateHint').textContent = '浏览器未开放本地存储，仍可使用密码进入。';
+    return false;
+  }
+  if (!record) return false;
+  gateButton.textContent = '正在自动进入…';
+  try {
+    const base = await restoreDevice(record);
+    const data = await decryptPayload(base, envelope);
+    openDashboard(data, true);
+    return true;
+  } catch (failure) {
+    try {
+      await forgetDevice();
+      showGateError('此设备的免密授权已失效，请重新输入密码。');
+    } catch (storageFailure) {
+      showGateError('免密授权无法清除，请清除此网站的数据或输入密码进入。');
+    }
+    return false;
   }
 }
 
 async function init() {
-  try {
-    envelope = await (await fetch('./data/cluster.enc.json', { cache: 'no-store' })).json();
-  } catch (failure) {
-    document.getElementById('gateHint').textContent = '数据文件加载失败，请稍后重试';
+  document.getElementById('gateForm').addEventListener('submit', onSubmit);
+  document.getElementById('retry').addEventListener('click', () => location.reload());
+  // Recheck the local grant after a back/forward-cache restore, including after logout.
+  window.addEventListener('pageshow', (event) => {
+    if (event.persisted) location.reload();
+  });
+  gateButton.textContent = '进入';
+  if (location.protocol === 'http:' && !window.isSecureContext) {
+    showGateError('当前连接不安全，请使用 HTTPS 访问集群状态页面。');
     return;
   }
-  document.getElementById('gateForm').addEventListener('submit', onSubmit);
-  document.getElementById('lock').addEventListener('click', () => location.reload());
+  if (!window.isSecureContext || !window.crypto || !crypto.subtle
+      || !window.TextEncoder || !window.TextDecoder) {
+    showGateError('当前浏览器不支持安全验证，请在最新版系统浏览器中打开。');
+    return;
+  }
+  gateButton.textContent = '正在加载…';
+  let response;
+  try {
+    response = await fetch('./data/cluster.enc.json', { cache: 'no-store' });
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+  } catch (failure) {
+    gateButton.textContent = '进入';
+    showGateError('集群数据加载失败，请检查网络后重试。', true);
+    return;
+  }
+  try {
+    envelope = parseEnvelope(await response.json());
+  } catch (failure) {
+    gateButton.textContent = '进入';
+    showGateError('集群数据格式异常，请稍后重新加载。', true);
+    return;
+  }
+  lock.addEventListener('click', logout);
   document.getElementById('users').addEventListener('input', syncFocus);
   document.getElementById('users').addEventListener('keydown', (event) => {
     if (event.key === 'Enter') queryUsers();
@@ -331,7 +496,10 @@ async function init() {
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && state.modal) closeModal();
   });
-  document.getElementById('gatePwd').focus();
+  if (!await tryRememberedDevice()) {
+    readyForPassword();
+    passwordInput.focus();
+  }
 }
 
 init();

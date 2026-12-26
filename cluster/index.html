@@ -4,18 +4,31 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>集群算力看板</title>
-<link rel="stylesheet" href="./style.css">
+<script>
+  // Fallback for previously cached HTTP responses on the production domain.
+  if (location.protocol === 'http:' && ['jisuan.bond', 'www.jisuan.bond'].includes(location.hostname)) {
+    location.replace('https://jisuan.bond' + location.pathname + location.search + location.hash);
+  }
+</script>
+<link rel="stylesheet" href="./style.css?v=9.2">
 </head>
 <body>
 
 <div class="gate" id="gate">
   <form class="gate-card" id="gateForm" autocomplete="off">
     <h1>集群算力看板</h1>
-    <p class="gate-sub">请输入访问密码</p>
-    <input id="gatePwd" type="password" placeholder="访问密码" autocomplete="current-password" required>
-    <button class="primary" id="gateBtn" type="submit">进入</button>
+    <label class="gate-sub" for="gatePwd">请输入访问密码</label>
+    <input id="gatePwd" type="password" placeholder="访问密码" autocomplete="current-password"
+           autocapitalize="off" autocorrect="off" spellcheck="false" required disabled>
+    <label class="remember">
+      <input type="checkbox" id="remember" autocomplete="off" disabled>
+      <span>记住此设备，下次自动进入</span>
+    </label>
+    <button class="primary" id="gateBtn" type="submit" disabled>正在加载…</button>
     <p class="gate-hint" id="gateHint">提示：集群的 IP 地址</p>
-    <p class="gate-error" id="gateError" hidden>密码不正确</p>
+    <p class="gate-error" id="gateError" role="alert" hidden></p>
+    <button class="ghost" type="button" id="retry" hidden>重新加载</button>
+    <noscript>请在浏览器中启用 JavaScript 后刷新页面。</noscript>
   </form>
 </div>
 
@@ -28,6 +41,7 @@
     <button class="ghost" id="lock">退出</button>
   </header>
 
+  <p class="notice" role="status" id="notice" hidden></p>
   <section class="grid" id="clusters"></section>
 
   <section class="panel">
@@ -62,6 +76,6 @@
   </section>
 </div>
 
-<script src="./app.js"></script>
+<script src="./app.js?v=9.2"></script>
 </body>
 </html>
